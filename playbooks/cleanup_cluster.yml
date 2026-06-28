@@ -1,0 +1,48 @@
+---
+# ============================================================
+# Playbook: 清理集群
+# 用法: ansible-playbook -i inventory.ini playbooks/cleanup_cluster.yml
+# ============================================================
+- name: 停止并清理 GreatSQL 双主复制集群
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 停止 GreatSQL 服务
+      systemd:
+        name: "{{ mysql_service_name }}"
+        state: stopped
+      ignore_errors: true
+
+    - name: 清理数据目录
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ greatsql_data_dir }}"
+        - "{{ greatsql_log_dir }}"
+        - "{{ greatsql_run_dir }}"
+        - "{{ greatsql_tmp_dir }}"
+      ignore_errors: true
+
+    - name: 重新创建空目录
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ greatsql_user }}"
+        group: "{{ greatsql_group }}"
+        mode: "0755"
+      loop:
+        - "{{ greatsql_data_dir }}"
+        - "{{ greatsql_log_dir }}"
+        - "{{ greatsql_run_dir }}"
+        - "{{ greatsql_tmp_dir }}"
+
+    - name: 移除 systemd 服务
+      file:
+        path: "{{ mysql_service_path }}"
+        state: absent
+      ignore_errors: true
+
+    - name: 重载 systemd
+      systemd:
+        daemon_reload: true

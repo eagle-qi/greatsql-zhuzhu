@@ -1,0 +1,152 @@
+---
+# ============================================================
+# Playbook: 双主复制切换 (计划内切换)
+# 功能: 将主节点N设为只读，将对端设为可写，实现秒级无中断切换
+# 用法:
+#   # 主A -> 主B: ansible-playbook -i inventory.ini playbooks/switch_master.yml -e target_master=B
+#   # 主B -> 主A: ansible-playbook -i inventory.ini playbooks/switch_master.yml -e target_master=A
+# ============================================================
+
+- name: 切换前预检 - 当前状态
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查节点复制状态
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G" 2>/dev/null
+        | grep -E 'Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Source_Host'
+      register: repl_check
+      changed_when: false
+      ignore_errors: true
+
+    - name: 显示预检结果
+      debug:
+        msg: "节点 {{ ansible_host }} 复制状态: {{ repl_check.stdout_lines }}"
+
+- name: 执行双主切换
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    # ========== 主A -> 主B (target_master=B) ==========
+    - name: "[A→B] 步骤1: 将主A设为只读"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON;"
+      when:
+        - target_master == "B"
+        - "'greatsql_node_a' in group_names"
+
+    - name: "[A→B] 步骤2: 等待主B追上主A (Seconds_Behind_Source=0)"
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G" 2>/dev/null
+        | grep 'Seconds_Behind_Source'
+        | awk '{print $2}'
+      register: slave_lag
+      when:
+        - target_master == "B"
+        - "'greatsql_node_b' in group_names"
+      changed_when: false
+      retries: 60
+      delay: 1
+      until: slave_lag.stdout | trim == '0'
+
+    - name: "[A→B] 步骤3: 将主B设为可写 (新主)"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SET GLOBAL read_only=OFF; SET GLOBAL super_read_only=OFF;"
+      when:
+        - target_master == "B"
+        - "'greatsql_node_b' in group_names"
+
+    - name: "[A→B] 切换完成"
+      debug:
+        msg:
+          - "=========================================="
+          - "  双主切换完成: 主A -> 主B"
+          - "  主A (192.168.10.202): read_only=ON"
+          - "  主B (192.168.10.203): read_only=OFF (新主)"
+          - "=========================================="
+      when:
+        - target_master == "B"
+        - "'greatsql_node_a' in group_names"
+
+    # ========== 主B -> 主A (target_master=A) ==========
+    - name: "[B→A] 步骤1: 将主B设为只读"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SET GLOBAL read_only=ON; SET GLOBAL super_read_only=ON;"
+      when:
+        - target_master == "A"
+        - "'greatsql_node_b' in group_names"
+
+    - name: "[B→A] 步骤2: 等待主A追上主B (Seconds_Behind_Source=0)"
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G" 2>/dev/null
+        | grep 'Seconds_Behind_Source'
+        | awk '{print $2}'
+      register: slave_lag
+      when:
+        - target_master == "A"
+        - "'greatsql_node_a' in group_names"
+      changed_when: false
+      retries: 60
+      delay: 1
+      until: slave_lag.stdout | trim == '0'
+
+    - name: "[B→A] 步骤3: 将主A设为可写 (新主)"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SET GLOBAL read_only=OFF; SET GLOBAL super_read_only=OFF;"
+      when:
+        - target_master == "A"
+        - "'greatsql_node_a' in group_names"
+
+    - name: "[B→A] 切换完成"
+      debug:
+        msg:
+          - "=========================================="
+          - "  双主切换完成: 主B -> 主A"
+          - "  主B (192.168.10.203): read_only=ON"
+          - "  主A (192.168.10.202): read_only=OFF (新主)"
+          - "=========================================="
+      when:
+        - target_master == "A"
+        - "'greatsql_node_a' in group_names"
+
+- name: 切换后验证
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 验证复制状态
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G" 2>/dev/null
+        | grep -E 'Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source'
+      register: post_check
+      changed_when: false
+
+    - name: "验证 read_only 状态"
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -N -e "SELECT @@read_only, @@super_read_only;"
+      register: readonly_check
+      changed_when: false
+
+    - name: 切换后最终状态
+      debug:
+        msg:
+          - "节点 {{ ansible_host }} 切换后状态:"
+          - "复制: {{ post_check.stdout_lines }}"
+          - "read_only / super_read_only: {{ readonly_check.stdout }}"

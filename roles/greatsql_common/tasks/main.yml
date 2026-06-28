@@ -1,0 +1,223 @@
+---
+# ============================================================
+# Role: greatsql_common — 环境初始化 (双主复制)
+# 功能: 关闭防火墙/SELinux, 安装依赖, 创建 mysql 用户, 准备目录
+# ============================================================
+
+- name: 关闭 firewalld 防火墙
+  systemd:
+    name: firewalld
+    state: stopped
+    enabled: false
+  ignore_errors: true
+
+- name: 检查 SELinux 当前状态
+  command: getenforce
+  register: selinux_status
+  changed_when: false
+  ignore_errors: true
+
+- name: 关闭 SELinux (永久)
+  selinux:
+    state: disabled
+  when: selinux_status.stdout is defined and selinux_status.stdout != 'Disabled'
+  ignore_errors: true
+
+- name: 临时关闭 SELinux (setenforce 0)
+  command: setenforce 0
+  when: selinux_status.stdout is defined and selinux_status.stdout == 'Enforcing'
+  changed_when: false
+  ignore_errors: true
+
+- name: 修复 CentOS 8 / RHEL 8 系列 yum 仓库 (EOL 后 mirror 已下线)
+  shell: |
+    if [ -f /etc/os-release ]; then
+      . /etc/os-release
+    fi
+    # CentOS 8 / Rocky 8 / Alma 8 等 el8 系统，若 mirrorlist 不可用则切换到 vault 源
+    for f in /etc/yum.repos.d/*.repo; do
+      [ -f "$f" ] && grep -q 'mirrorlist=' "$f" 2>/dev/null && sed -i 's/^mirrorlist=/#mirrorlist=/g' "$f" && sed -i 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' "$f"
+    done
+    yum clean all 2>/dev/null
+    yum makecache 2>/dev/null || true
+  register: fix_repo
+  changed_when: false
+  ignore_errors: true
+
+- name: 检查 EPEL 仓库是否已安装
+  command: rpm -q epel-release
+  register: epel_installed
+  changed_when: false
+  ignore_errors: true
+
+- name: 安装 EPEL 仓库
+  yum:
+    name: epel-release
+    state: present
+  when: epel_installed is failed
+  register: epel_install
+  ignore_errors: true
+
+- name: 逐检查包是否已安装（跳过已安装的）
+  command: "rpm -q {{ item }}"
+  register: pkg_check
+  changed_when: false
+  ignore_errors: true
+  loop:
+    - libaio
+    - numactl
+    - numactl-libs
+    - libaio-devel
+    - ncurses-compat-libs
+    - openssl
+    - openssl-devel
+    - perl
+    - perl-Data-Dumper
+    - wget
+    - net-tools
+    - telnet
+    - lsof
+
+- name: 安装缺失的系统依赖包
+  yum:
+    name: "{{ missing_pkgs }}"
+    state: present
+  vars:
+    missing_pkgs: "{{ pkg_check.results | selectattr('failed', 'equalto', true) | map(attribute='item') | list }}"
+  register: yum_result
+  when: missing_pkgs | length > 0
+  ignore_errors: true
+
+- name: 检查 jemalloc 是否已安装
+  command: rpm -q jemalloc
+  register: jemalloc_installed
+  changed_when: false
+  ignore_errors: true
+
+- name: 安装 jemalloc
+  yum:
+    name: jemalloc
+    state: present
+  when: jemalloc_installed is failed
+  ignore_errors: true
+  register: jemalloc_result
+
+- name: 检查 jemalloc-devel 是否已安装
+  command: rpm -q jemalloc-devel
+  register: jemalloc_devel_installed
+  changed_when: false
+  ignore_errors: true
+
+- name: 安装 jemalloc-devel
+  yum:
+    name: jemalloc-devel
+    state: present
+  when:
+    - jemalloc_devel_installed is failed
+    - jemalloc_result is defined and jemalloc_result is succeeded
+  ignore_errors: true
+
+- name: 创建 mysql 组
+  group:
+    name: "{{ greatsql_group }}"
+    system: true
+    state: present
+
+- name: 创建 mysql 用户
+  user:
+    name: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    system: true
+    create_home: false
+    shell: /sbin/nologin
+
+- name: 创建数据目录
+  file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0755"
+  loop:
+    - "{{ greatsql_base_dir }}"
+    - "{{ greatsql_data_dir }}"
+    - "{{ greatsql_log_dir }}"
+    - "{{ greatsql_run_dir }}"
+    - "{{ greatsql_tmp_dir }}"
+    - "{{ backup_dir }}"
+
+- name: 设置 jemalloc 环境变量
+  copy:
+    content: |
+      LD_PRELOAD=/usr/lib64/libjemalloc.so.1
+      MALLOC_CONF=background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000
+    dest: /etc/sysconfig/greatsql
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: 配置系统内核参数 (limits.conf)
+  pam_limits:
+    domain: "{{ greatsql_user }}"
+    limit_type: "{{ item.type }}"
+    limit_item: "{{ item.item }}"
+    value: "{{ item.value }}"
+  loop:
+    - { type: 'soft', item: 'nofile', value: '65535' }
+    - { type: 'hard', item: 'nofile', value: '65535' }
+    - { type: 'soft', item: 'nproc', value: '65535' }
+    - { type: 'hard', item: 'nproc', value: '65535' }
+    - { type: 'soft', item: 'memlock', value: 'unlimited' }
+    - { type: 'hard', item: 'memlock', value: 'unlimited' }
+  ignore_errors: true
+
+- name: 配置系统内核参数 (sysctl)
+  sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    reload: true
+  loop:
+    - { key: 'vm.swappiness', value: '1' }
+    - { key: 'vm.dirty_background_ratio', value: '5' }
+    - { key: 'vm.dirty_ratio', value: '10' }
+    - { key: 'kernel.sem', value: '250 32000 100 200' }
+    - { key: 'net.ipv4.tcp_tw_reuse', value: '1' }
+    - { key: 'net.core.somaxconn', value: '65535' }
+    - { key: 'net.ipv4.tcp_max_syn_backlog', value: '65535' }
+    - { key: 'net.core.netdev_max_backlog', value: '65535' }
+  ignore_errors: true
+
+- name: 禁用 Transparent Huge Pages (THP)
+  shell: |
+    echo never > /sys/kernel/mm/transparent_hugepage/enabled
+    echo never > /sys/kernel/mm/transparent_hugepage/defrag
+  ignore_errors: true
+  changed_when: false
+
+- name: 设置 THP 禁用开机自启 (systemd service)
+  copy:
+    content: |
+      [Unit]
+      Description=Disable Transparent Huge Pages (THP)
+      After=network.target
+
+      [Service]
+      Type=oneshot
+      ExecStart=/bin/sh -c "echo never > /sys/kernel/mm/transparent_hugepage/enabled && echo never > /sys/kernel/mm/transparent_hugepage/defrag"
+      RemainAfterExit=yes
+
+      [Install]
+      WantedBy=multi-user.target
+    dest: /etc/systemd/system/disable-thp.service
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: 启用 THP 禁用服务
+  systemd:
+    name: disable-thp
+    state: started
+    enabled: true
+    daemon_reload: true
+  ignore_errors: true

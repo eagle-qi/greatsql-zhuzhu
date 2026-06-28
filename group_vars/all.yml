@@ -1,0 +1,108 @@
+# ============================================================
+# GreatSQL 8.4.4-4 双主复制集群 - 全局变量
+# 可在不同环境中修改以下参数实现复用
+# ============================================================
+
+# ==================== 集群拓扑 ====================
+greatsql_version: "8.4.4-4"
+greatsql_version_short: "8.4.4"
+
+# 双主节点
+node_a_ip: "192.168.10.202"
+node_b_ip: "192.168.10.203"
+monitor_ip: "192.168.10.201"
+
+# ==================== GreatSQL 安装参数 ====================
+greatsql_base_dir: "/usr/local/GreatSQL-8.4.4-4-Linux-glibc2.28-x86_64"
+greatsql_data_dir: "/data/GreatSQL/data"
+greatsql_log_dir: "/data/GreatSQL/log"
+greatsql_run_dir: "/data/GreatSQL/run"
+greatsql_tmp_dir: "/data/GreatSQL/tmp"
+greatsql_port: 3306
+greatsql_admin_port: 33062
+greatsql_user: "mysql"
+greatsql_group: "mysql"
+
+# GreatSQL 安装包
+greatsql_tarball: "GreatSQL-8.4.4-4-Linux-glibc2.28-x86_64.tar.xz"
+greatsql_download_url: "https://product.greatdb.com/GreatSQL-8.4.4-4/GreatSQL-8.4.4-4-Linux-glibc2.28-x86_64.tar.xz"
+
+# ==================== 数据库管理员 ====================
+mysql_root_password: "GreatSQL@2026"
+
+# 复制用户
+replication_user: "greatsql_repl"
+replication_password: "GreatSQLRepl@2026"
+
+# ==================== 双主复制参数 ====================
+# 防止复制回路 (GreatSQL 特有参数)
+replicate_server_mode: 1
+
+# 自增列冲突避免: 节点A用奇数, 节点B用偶数
+auto_increment_increment: 2
+auto_increment_offset_node_a: 1
+auto_increment_offset_node_b: 2
+
+# 复制过滤: 不复制 mysql 等管理库的 binlog（ha_test 不在过滤列表中，作为HA测试用）
+replicate_ignore_db: "mysql,information_schema,performance_schema,sys"
+
+# ==================== 备份参数 ====================
+backup_dir: "/data/backup"
+backup_retention_days: 7
+xtrabackup_version: "8.4"
+
+# ==================== 监控参数 (docker-compose) ====================
+monitor_data_dir: "/opt/monitoring"
+prometheus_version: "latest"
+grafana_version: "latest"
+alertmanager_version: "latest"
+mysqld_exporter_version: "latest"
+node_exporter_version: "latest"
+
+# Prometheus
+prometheus_port: 9090
+prometheus_retention: "15d"
+
+# Grafana
+grafana_port: 3000
+grafana_admin_password: "admin@2026"
+
+# Alertmanager
+alertmanager_port: 9093
+
+# MySQL Exporter
+mysqld_exporter_port: 9104
+
+# Node Exporter
+node_exporter_port: 9100
+
+# 监控用户
+monitor_db_user: "exporter"
+monitor_db_password: "Monitor@2026"
+
+# ==================== 系统路径 / 服务名称 ====================
+mysql_config_file: "/etc/my.cnf"
+
+mysql_service_name: "mysqld"
+mysql_service_path: "/etc/systemd/system/mysqld.service"
+
+backup_script_dir: "/usr/local/bin"
+
+# Node Exporter
+node_exporter_package: "node_exporter-1.8.2.linux-amd64.tar.gz"
+node_exporter_dir: "/usr/local/node_exporter-1.8.2.linux-amd64"
+node_exporter_service_name: "node_exporter"
+node_exporter_service_path: "/etc/systemd/system/node_exporter.service"
+node_exporter_dl_url: "https://github.com/prometheus/node_exporter/releases/download/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz"
+node_exporter_mirror_url: "https://mirrors.tuna.tsinghua.edu.cn/github-release/prometheus/node_exporter/v1.8.2/node_exporter-1.8.2.linux-amd64.tar.gz"
+
+# Docker 监控容器名称
+docker_prometheus_container: "prometheus"
+docker_grafana_container: "grafana"
+docker_alertmanager_container: "alertmanager"
+
+# 告警通知
+alertmanager_smtp_host: "smtp.example.com"
+alertmanager_smtp_port: 587
+alertmanager_smtp_from: "alert@example.com"
+alertmanager_smtp_to: "dba@example.com"

@@ -1,0 +1,211 @@
+---
+# ============================================================
+# Playbook: 部署监控系统 (Prometheus + Grafana + Alertmanager + Exporters)
+# 用法: ansible-playbook -i inventory.ini playbooks/deploy_monitoring.yml
+# ============================================================
+
+- name: 1. 在双主节点创建监控用户 (exporter)
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 创建监控用户 (exporter)
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "
+        CREATE USER IF NOT EXISTS '{{ monitor_db_user }}'@'%'
+          IDENTIFIED BY '{{ monitor_db_password }}'
+          WITH MAX_USER_CONNECTIONS 10;
+        GRANT SELECT, PROCESS, REPLICATION CLIENT, RELOAD ON *.*
+          TO '{{ monitor_db_user }}'@'%';
+        FLUSH PRIVILEGES;
+        "
+      register: create_monitor_user
+      changed_when: false
+      retries: 3
+      delay: 2
+      until: create_monitor_user.rc == 0
+  tags:
+    - monitor_user
+
+- name: 2. 在所有集群节点安装 Node Exporter
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查 Node Exporter 是否已安装
+      stat:
+        path: "{{ node_exporter_dir }}/node_exporter"
+      register: ne_binary
+
+    - name: 下载 Node Exporter 安装包 (GitHub 主源)
+      get_url:
+        url: "{{ node_exporter_dl_url }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+        mode: "0644"
+        timeout: 120
+      register: ne_download
+      when: not ne_binary.stat.exists
+      retries: 3
+      delay: 5
+      until: ne_download is succeeded
+      ignore_errors: true
+
+    - name: 下载 Node Exporter 安装包 (国内镜像备选)
+      get_url:
+        url: "{{ node_exporter_mirror_url }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+        mode: "0644"
+        timeout: 120
+      register: ne_download_mirror
+      when:
+        - not ne_binary.stat.exists
+        - ne_download is failed
+      retries: 3
+      delay: 5
+      until: ne_download_mirror is succeeded
+      ignore_errors: true
+
+    - name: 从本地分发 Node Exporter (若本地有包)
+      copy:
+        src: "../{{ node_exporter_package }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+      when:
+        - not ne_binary.stat.exists
+        - ne_download is failed
+        - ne_download_mirror is failed
+      ignore_errors: true
+
+    - name: 解压 Node Exporter
+      unarchive:
+        src: "/tmp/{{ node_exporter_package }}"
+        dest: /usr/local
+        remote_src: true
+      when: not ne_binary.stat.exists
+      ignore_errors: true
+
+    - name: 安装 Node Exporter systemd 服务
+      copy:
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+          [Service]
+          Type=simple
+          ExecStart={{ node_exporter_dir }}/node_exporter --web.listen-address=:{{ node_exporter_port }}
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+        dest: "{{ node_exporter_service_path }}"
+        mode: "0644"
+      register: ne_svc
+
+    - name: 启动 Node Exporter
+      systemd:
+        name: "{{ node_exporter_service_name }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      when: ne_svc is changed
+      ignore_errors: true
+
+    - name: 清理 Node Exporter 安装包
+      file:
+        path: "/tmp/{{ node_exporter_package }}"
+        state: absent
+  tags:
+    - exporters
+
+- name: 3. 在监控节点安装 Node Exporter
+  hosts: monitor
+  gather_facts: true
+  tasks:
+    - name: 检查 Node Exporter 是否已安装
+      stat:
+        path: "{{ node_exporter_dir }}/node_exporter"
+      register: ne_binary
+
+    - name: 下载 Node Exporter 安装包 (GitHub 主源)
+      get_url:
+        url: "{{ node_exporter_dl_url }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+        mode: "0644"
+        timeout: 120
+      register: ne_download
+      when: not ne_binary.stat.exists
+      retries: 3
+      delay: 5
+      until: ne_download is succeeded
+      ignore_errors: true
+
+    - name: 下载 Node Exporter 安装包 (国内镜像备选)
+      get_url:
+        url: "{{ node_exporter_mirror_url }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+        mode: "0644"
+        timeout: 120
+      register: ne_download_mirror
+      when:
+        - not ne_binary.stat.exists
+        - ne_download is failed
+      retries: 3
+      delay: 5
+      until: ne_download_mirror is succeeded
+      ignore_errors: true
+
+    - name: 从本地分发 Node Exporter (若本地有包)
+      copy:
+        src: "../{{ node_exporter_package }}"
+        dest: "/tmp/{{ node_exporter_package }}"
+      when:
+        - not ne_binary.stat.exists
+        - ne_download is failed
+        - ne_download_mirror is failed
+      ignore_errors: true
+
+    - name: 解压 Node Exporter
+      unarchive:
+        src: "/tmp/{{ node_exporter_package }}"
+        dest: /usr/local
+        remote_src: true
+      when: not ne_binary.stat.exists
+      ignore_errors: true
+
+    - name: 安装 Node Exporter systemd 服务
+      copy:
+        content: |
+          [Unit]
+          Description=Node Exporter
+          After=network.target
+          [Service]
+          Type=simple
+          ExecStart={{ node_exporter_dir }}/node_exporter --web.listen-address=:{{ node_exporter_port }}
+          Restart=always
+          [Install]
+          WantedBy=multi-user.target
+        dest: "{{ node_exporter_service_path }}"
+        mode: "0644"
+      register: ne_svc
+
+    - name: 启动 Node Exporter
+      systemd:
+        name: "{{ node_exporter_service_name }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      when: ne_svc is changed
+      ignore_errors: true
+
+    - name: 清理 Node Exporter 安装包
+      file:
+        path: "/tmp/{{ node_exporter_package }}"
+        state: absent
+  tags:
+    - exporters
+
+- name: 4. 部署监控主栈 (Prometheus + Grafana + Alertmanager + MySQL Exporters)
+  hosts: monitor
+  gather_facts: true
+  roles:
+    - role: monitoring
+  tags:
+    - monitor

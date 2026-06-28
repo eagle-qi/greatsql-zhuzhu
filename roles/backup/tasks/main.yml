@@ -1,0 +1,92 @@
+---
+# ============================================================
+# Role: backup — xtrabackup 备份/恢复
+# 功能: 安装 xtrabackup, 配置全量备份, 配置 binlog 备份
+# 注意: 双主模式下备份在节点A上执行
+# ============================================================
+
+- name: 安装 Percona yum 仓库
+  command: rpm -ivh https://repo.percona.com/yum/percona-release-latest.noarch.rpm
+  args:
+    creates: /usr/bin/percona-release
+  ignore_errors: true
+  register: percona_repo
+  changed_when: percona_repo.rc == 0
+
+- name: 启用 Percona tools 仓库
+  command: percona-release enable-only tools release
+  changed_when: false
+  ignore_errors: true
+  when: percona_repo is succeeded
+
+- name: 安装 xtrabackup
+  yum:
+    name: percona-xtrabackup-84
+    state: present
+  ignore_errors: true
+  register: xb_install
+  retries: 3
+  delay: 5
+  until: xb_install is succeeded
+
+- name: 创建备份目录
+  file:
+    path: "{{ backup_dir }}/{{ item }}"
+    state: directory
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0755"
+  loop:
+    - full
+    - binlog
+    - logs
+
+- name: 部署全量备份脚本
+  template:
+    src: xtrabackup_full.sh.j2
+    dest: "{{ backup_script_dir }}/xtrabackup_full.sh"
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0755"
+
+- name: 部署 Binlog 备份脚本
+  template:
+    src: binlog_backup.sh.j2
+    dest: "{{ backup_script_dir }}/binlog_backup.sh"
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0755"
+
+- name: 部署备份清理脚本
+  template:
+    src: backup_cleanup.sh.j2
+    dest: "{{ backup_script_dir }}/backup_cleanup.sh"
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0755"
+
+- name: 配置备份 crontab (每天凌晨 2:00 全量备份)
+  cron:
+    name: "GreatSQL daily full backup"
+    job: "{{ backup_script_dir }}/xtrabackup_full.sh >> {{ backup_dir }}/logs/backup.log 2>&1"
+    minute: "0"
+    hour: "2"
+    user: "{{ greatsql_user }}"
+    cron_file: greatsql_backup
+
+- name: 配置 binlog 备份 crontab (每 5 分钟一次)
+  cron:
+    name: "GreatSQL binlog backup"
+    job: "{{ backup_script_dir }}/binlog_backup.sh >> {{ backup_dir }}/logs/binlog_backup.log 2>&1"
+    minute: "*/5"
+    user: "{{ greatsql_user }}"
+    cron_file: greatsql_binlog
+
+- name: 配置备份清理 crontab (每天凌晨 3:00)
+  cron:
+    name: "GreatSQL backup cleanup"
+    job: "{{ backup_script_dir }}/backup_cleanup.sh >> {{ backup_dir }}/logs/cleanup.log 2>&1"
+    minute: "0"
+    hour: "3"
+    user: "{{ greatsql_user }}"
+    cron_file: greatsql_cleanup

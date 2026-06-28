@@ -1,0 +1,177 @@
+---
+# ============================================================
+# Role: greatsql_repl — 初始化数据库并配置双主复制
+# 功能: 初始化数据库, 创建复制用户, 建立双向复制通道
+# ============================================================
+
+# ==================== 第一阶段: 初始化数据库 ====================
+- name: 检查数据目录是否已初始化
+  stat:
+    path: "{{ greatsql_data_dir }}/mysql"
+  register: datadir_check
+
+- name: 清理数据目录残留文件 (确保为空)
+  shell: |
+    rm -rf {{ greatsql_data_dir }}/*
+    chown -R {{ greatsql_user }}:{{ greatsql_group }} {{ greatsql_data_dir }}
+  when: not datadir_check.stat.exists
+  changed_when: true
+
+- name: 初始化 GreatSQL 数据库
+  command: >
+    {{ greatsql_base_dir }}/bin/mysqld
+    --defaults-file=/etc/my.cnf
+    --initialize-insecure
+    --user={{ greatsql_user }}
+  when: not datadir_check.stat.exists
+  register: init_result
+
+- name: 启动 GreatSQL 服务
+  systemd:
+    name: mysqld
+    state: started
+    enabled: true
+  register: start_result
+
+- name: 等待 GreatSQL 端口就绪
+  wait_for:
+    port: "{{ greatsql_port }}"
+    host: "{{ ansible_host }}"
+    timeout: 60
+    state: started
+
+- name: 检查 root@localhost 密码是否已设置
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -h localhost -S {{ greatsql_run_dir }}/mysql.sock
+    -e "SELECT 1;"
+  register: root_pw_check
+  changed_when: false
+  ignore_errors: true
+
+- name: 设置 root@localhost 密码 (首次初始化)
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -h localhost -S {{ greatsql_run_dir }}/mysql.sock
+    -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mysql_root_password }}';"
+  register: set_root_pw
+  changed_when: false
+  when: root_pw_check is failed
+  retries: 5
+  delay: 3
+  until: set_root_pw.rc == 0
+
+# ==================== 第二阶段: 创建复制用户 ====================
+- name: 创建双主复制用户
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -e "
+    SET SESSION sql_log_bin=0;
+    CREATE USER IF NOT EXISTS '{{ replication_user }}'@'%'
+      IDENTIFIED WITH mysql_native_password BY '{{ replication_password }}';
+    GRANT REPLICATION SLAVE, REPLICATION CLIENT, BACKUP_ADMIN ON *.*
+      TO '{{ replication_user }}'@'%';
+    SET SESSION sql_log_bin=1;
+    "
+  register: create_repl_user
+  changed_when: false
+  retries: 3
+  delay: 2
+  until: create_repl_user.rc == 0
+
+# ==================== 第三阶段: 配置双向复制 ====================
+
+- name: 检查复制是否已配置并运行
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -NBe "SELECT COUNT(*) FROM performance_schema.replication_applier_status"
+  register: repl_configured
+  changed_when: false
+  ignore_errors: true
+
+- name: 判断是否需要配置复制
+  set_fact:
+    repl_already_ok: "{{ repl_configured.rc == 0 and repl_configured.stdout | trim != '0' }}"
+
+# --- 节点 A -> 节点 B 复制 ---
+- name: 在节点A上配置到节点B的复制
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -e "
+    STOP REPLICA FOR CHANNEL '';
+    CHANGE REPLICATION SOURCE TO
+      SOURCE_HOST='{{ node_b_ip }}',
+      SOURCE_PORT={{ greatsql_port }},
+      SOURCE_USER='{{ replication_user }}',
+      SOURCE_PASSWORD='{{ replication_password }}',
+      SOURCE_AUTO_POSITION=1,
+      GET_SOURCE_PUBLIC_KEY=1;
+    START REPLICA;
+    "
+  when:
+    - "'greatsql_node_a' in group_names"
+    - not repl_already_ok | default(false)
+  register: setup_a_to_b
+  changed_when: false
+  retries: 5
+  delay: 5
+  until: setup_a_to_b.rc == 0
+
+# --- 节点 B -> 节点 A 复制 ---
+- name: 在节点B上配置到节点A的复制
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -e "
+    STOP REPLICA FOR CHANNEL '';
+    CHANGE REPLICATION SOURCE TO
+      SOURCE_HOST='{{ node_a_ip }}',
+      SOURCE_PORT={{ greatsql_port }},
+      SOURCE_USER='{{ replication_user }}',
+      SOURCE_PASSWORD='{{ replication_password }}',
+      SOURCE_AUTO_POSITION=1,
+      GET_SOURCE_PUBLIC_KEY=1;
+    START REPLICA;
+    "
+  when:
+    - "'greatsql_node_b' in group_names"
+    - not repl_already_ok | default(false)
+  register: setup_b_to_a
+  changed_when: false
+  retries: 5
+  delay: 5
+  until: setup_b_to_a.rc == 0
+
+# ==================== 第四阶段: 验证复制状态 ====================
+- name: 等待复制连接稳定
+  pause:
+    seconds: 5
+
+- name: 检查本节点复制状态
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -e "SHOW REPLICA STATUS\G"
+  register: replica_status
+  changed_when: false
+
+- name: 显示复制状态 (关键字段)
+  debug:
+    msg:
+      - "=== 节点 {{ ansible_host }} 复制状态 ==="
+      - "{{ replica_status.stdout_lines | select('match', '.*(Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Source_Host|Source_Port|Auto_Position|Last_IO_Error|Last_SQL_Error).*') | list }}"
+  when: replica_status.rc == 0
+
+# ==================== 第五阶段: 创建 root@'%' 远程访问账号 ====================
+- name: 创建 root 远程访问账号
+  command: >
+    {{ greatsql_base_dir }}/bin/mysql
+    -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+    -e "
+    CREATE USER IF NOT EXISTS 'root'@'%' IDENTIFIED BY '{{ mysql_root_password }}';
+    GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION;
+    "
+  changed_when: false

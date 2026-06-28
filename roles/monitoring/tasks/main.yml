@@ -1,0 +1,226 @@
+---
+# ============================================================
+# Role: monitoring — Prometheus + Grafana + Alertmanager (双主复制)
+# 功能: 使用 docker-compose 在监控主机上部署监控栈
+# ============================================================
+
+- name: 修复 yum 仓库 (CentOS 8 EOL 兼容)
+  shell: |
+    for f in /etc/yum.repos.d/*.repo; do
+      [ -f "$f" ] && grep -q 'mirrorlist=' "$f" 2>/dev/null && sed -i 's/^mirrorlist=/#mirrorlist=/g' "$f" && sed -i 's|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' "$f"
+    done
+    yum clean all 2>/dev/null
+    yum makecache 2>/dev/null || true
+  register: fix_repo_monitor
+  changed_when: false
+  ignore_errors: true
+
+- name: 安装 Docker 依赖
+  yum:
+    name:
+      - yum-utils
+      - device-mapper-persistent-data
+      - lvm2
+      - curl
+    state: present
+  ignore_errors: true
+  register: docker_dep_install
+
+- name: 添加 Docker CE yum 源
+  yum_repository:
+    name: docker-ce
+    description: Docker CE Stable
+    baseurl: https://download.docker.com/linux/centos/8/x86_64/stable
+    gpgcheck: true
+    gpgkey: https://download.docker.com/linux/centos/gpg
+    enabled: true
+  ignore_errors: true
+
+- name: 安装 Docker CE
+  yum:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
+    state: present
+  register: docker_install
+  retries: 3
+  delay: 5
+  until: docker_install is succeeded
+  ignore_errors: true
+
+- name: 启动 Docker
+  systemd:
+    name: docker
+    state: started
+    enabled: true
+
+- name: 配置 Docker 镜像加速
+  copy:
+    content: |
+      {
+        "registry-mirrors": [
+          "https://mirror.ccs.tencentyun.com",
+          "https://docker.m.daocloud.io",
+          "https://dockerproxy.com"
+        ],
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "100m",
+          "max-file": "3"
+        }
+      }
+    dest: /etc/docker/daemon.json
+    owner: root
+    group: root
+    mode: "0644"
+  register: docker_config
+
+- name: 重启 Docker (应用镜像加速)
+  systemd:
+    name: docker
+    state: restarted
+    daemon_reload: true
+  when: docker_config is changed
+
+- name: 创建监控目录结构
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ monitor_data_dir }}"
+    - "{{ monitor_data_dir }}/prometheus/data"
+    - "{{ monitor_data_dir }}/prometheus/rules"
+    - "{{ monitor_data_dir }}/grafana/data"
+    - "{{ monitor_data_dir }}/grafana/dashboards"
+    - "{{ monitor_data_dir }}/grafana/provisioning/datasources"
+    - "{{ monitor_data_dir }}/grafana/provisioning/dashboards"
+    - "{{ monitor_data_dir }}/alertmanager"
+
+- name: 修正 Prometheus 数据目录权限 (容器内 nobody uid=65534)
+  file:
+    path: "{{ monitor_data_dir }}/prometheus/data"
+    owner: 65534
+    group: 65534
+    mode: "0755"
+
+- name: 修正 Grafana 数据目录权限 (容器内 grafana uid=472)
+  file:
+    path: "{{ monitor_data_dir }}/grafana/data"
+    owner: 472
+    group: 472
+    mode: "0755"
+
+- name: 生成 docker-compose.yml
+  template:
+    src: docker-compose.yml.j2
+    dest: "{{ monitor_data_dir }}/docker-compose.yml"
+    mode: "0644"
+
+- name: 生成 Prometheus 配置
+  template:
+    src: prometheus.yml.j2
+    dest: "{{ monitor_data_dir }}/prometheus/prometheus.yml"
+    mode: "0644"
+
+- name: 生成 Prometheus 告警规则
+  template:
+    src: prometheus-alert-rules.yml.j2
+    dest: "{{ monitor_data_dir }}/prometheus/rules/repl-rules.yml"
+    mode: "0644"
+
+- name: 生成 Alertmanager 配置
+  template:
+    src: alertmanager.yml.j2
+    dest: "{{ monitor_data_dir }}/alertmanager/alertmanager.yml"
+    mode: "0644"
+
+- name: 生成 Grafana 数据源配置
+  template:
+    src: grafana-datasources.yml.j2
+    dest: "{{ monitor_data_dir }}/grafana/provisioning/datasources/prometheus.yml"
+    mode: "0644"
+
+- name: 生成 Grafana Dashboard 配置
+  template:
+    src: grafana-dashboards.yml.j2
+    dest: "{{ monitor_data_dir }}/grafana/provisioning/dashboards/default.yml"
+    mode: "0644"
+
+- name: 创建 MySQL Exporter 配置目录
+  file:
+    path: "{{ monitor_data_dir }}/mysqld_exporter_{{ item }}"
+    state: directory
+    mode: "0755"
+  with_sequence: start=1 end={{ groups['greatsql_cluster'] | length }}
+
+- name: 生成 MySQL Exporter .my.cnf 文件
+  template:
+    src: mysqld-exporter.cnf.j2
+    dest: "{{ monitor_data_dir }}/mysqld_exporter_{{ ansible_loop.index }}/.my.cnf"
+    owner: 65534
+    group: 65534
+    mode: "0400"
+  loop: "{{ groups['greatsql_cluster'] }}"
+  loop_control:
+    loop_var: host
+    extended: true
+
+- name: 启动监控栈 (docker-compose up -d)
+  command: docker compose -f {{ monitor_data_dir }}/docker-compose.yml up -d
+  args:
+    chdir: "{{ monitor_data_dir }}"
+  register: compose_up
+  changed_when: "'Creating' in compose_up.stdout or 'Starting' in compose_up.stdout or 'Recreating' in compose_up.stdout"
+
+- name: 等待服务就绪
+  wait_for:
+    port: "{{ item }}"
+    host: "{{ monitor_ip }}"
+    timeout: 120
+    state: started
+  loop:
+    - "{{ prometheus_port }}"
+    - "{{ grafana_port }}"
+    - "{{ alertmanager_port }}"
+
+- name: "下载 Grafana MySQL Dashboard (ID 14057)"
+  get_url:
+    url: "https://grafana.com/api/dashboards/14057/revisions/latest/download"
+    dest: "{{ monitor_data_dir }}/grafana/dashboards/mysql-overview.json"
+    mode: "0644"
+  register: dash_dl
+  retries: 3
+  delay: 5
+  until: dash_dl is succeeded
+  ignore_errors: true
+
+- name: 清除 Grafana 缓存 (确保 Dashboard 重新加载)
+  file:
+    path: "{{ monitor_data_dir }}/grafana/data/grafana.db"
+    state: absent
+  ignore_errors: true
+
+- name: 重启 Grafana 加载 Dashboard
+  command: docker restart grafana
+  changed_when: true
+  ignore_errors: true
+
+- name: 等待 Grafana 重新就绪
+  wait_for:
+    port: "{{ grafana_port }}"
+    host: "{{ monitor_ip }}"
+    timeout: 60
+    state: started
+
+- name: 显示监控信息
+  debug:
+    msg:
+      - "=========================================="
+      - "监控系统部署完成 (双主复制集群)"
+      - "Prometheus:    http://{{ monitor_ip }}:{{ prometheus_port }}"
+      - "Grafana:       http://{{ monitor_ip }}:{{ grafana_port }} (admin/{{ grafana_admin_password }})"
+      - "Alertmanager:  http://{{ monitor_ip }}:{{ alertmanager_port }}"
+      - "=========================================="

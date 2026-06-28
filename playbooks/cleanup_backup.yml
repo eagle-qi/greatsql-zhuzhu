@@ -1,0 +1,46 @@
+---
+# ============================================================
+# Playbook: 清理备份系统
+# 用法:
+#   仅清理定时任务（保留脚本和备份数据）:
+#     ansible-playbook -i inventory.ini playbooks/cleanup_backup.yml
+#
+#   同时清理备份数据:
+#     ansible-playbook -i inventory.ini playbooks/cleanup_backup.yml -e clean_data=true
+#
+# 注意: 不删除备份脚本，下次只需执行 deploy_backup.yml 即可重新配置 crontab
+# ============================================================
+- name: 清理备份系统 (仅在节点A)
+  hosts: greatsql_node_a
+  gather_facts: false
+  vars:
+    clean_data: false
+  tasks:
+    - name: 移除全量备份 crontab
+      cron:
+        name: "GreatSQL daily full backup"
+        cron_file: greatsql_backup
+        user: "{{ greatsql_user }}"
+        state: absent
+
+    - name: 移除 binlog 备份 crontab
+      cron:
+        name: "GreatSQL binlog backup"
+        cron_file: greatsql_binlog
+        user: "{{ greatsql_user }}"
+        state: absent
+
+    - name: 移除备份清理 crontab
+      cron:
+        name: "GreatSQL backup cleanup"
+        cron_file: greatsql_cleanup
+        user: "{{ greatsql_user }}"
+        state: absent
+
+    - name: 清理备份数据目录
+      file:
+        path: "{{ backup_dir }}"
+        state: absent
+      when: clean_data | bool
+  tags:
+    - cleanup_backup

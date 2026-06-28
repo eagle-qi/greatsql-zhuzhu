@@ -1,0 +1,403 @@
+---
+# ============================================================
+# Playbook: 复制告警规则测试
+# 测试: GreatSQLReplicationIOError / SQLError / Lag
+# ============================================================
+
+- name: 0. 测试前检查复制状态
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: pre_check
+      changed_when: false
+
+    - name: 显示初始状态
+      debug:
+        msg: "{{ pre_check.stdout_lines | select('match', '.*(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source).*') }}"
+
+- name: "=== 测试1: GreatSQLReplicationIOError ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  vars:
+    test_name: "GreatSQLReplicationIOError"
+  tasks:
+    - name: "[IO-1] 在节点A STOP REPLICA IO_THREAD"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "STOP REPLICA IO_THREAD; SHOW REPLICA STATUS\G"
+      register: io_test_stop
+
+    - name: "[IO-2] 确认IO线程已停止"
+      debug:
+        msg:
+          - "节点A IO线程状态: {{ io_test_stop.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+
+    - name: "[IO-3] 等待告警触发 (scrape 15s + for 1m + buffer = 80s)"
+      pause:
+        seconds: 80
+
+- name: =测试1= 检查 Prometheus + Alertmanager 告警
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: "[IO-4] 查询 Prometheus Alerts"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: io_prom_alerts
+      changed_when: false
+
+    - name: "[IO-5] 显示 Prometheus 告警"
+      debug:
+        msg:
+          - "--- Prometheus ALERTS (firing only) ---"
+          - "{{ io_prom_alerts.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | to_nice_json }}"
+
+    - name: "[IO-6] 查询 Alertmanager"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: io_am_alerts
+      changed_when: false
+
+    - name: "[IO-7] Alertmanager 活跃告警"
+      debug:
+        msg:
+          - "--- Alertmanager ---"
+          - "告警数量: {{ io_am_alerts.json | length }}"
+          - "{{ io_am_alerts.json | to_nice_json }}"
+
+- name: "=== 测试1 恢复 ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[IO-R1] 恢复 IO_THREAD"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "START REPLICA IO_THREAD;"
+      changed_when: false
+
+    - name: "[IO-R2] 等待恢复"
+      pause:
+        seconds: 5
+
+    - name: "[IO-R3] 确认IO线程恢复"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: io_restored
+      changed_when: false
+
+    - name: "[IO-R4] IO线程恢复状态"
+      debug:
+        msg:
+          - "IO: {{ io_restored.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "SQL: {{ io_restored.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "延迟: {{ io_restored.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first }}s"
+
+- name: =测试1= 恢复后告警检查
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待告警解除 (scrape 15s)
+      pause:
+        seconds: 20
+
+    - name: 确认告警已解除
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: io_resolved
+      changed_when: false
+
+    - name: 恢复后状态
+      debug:
+        msg:
+          - "Prometheus firing: {{ io_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length }}"
+          - "{{ '✅ GreatSQLReplicationIOError 测试完成' if (io_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length) == 0 else '⚠ 仍有告警' }}"
+
+- name: "=== 测试2: GreatSQLReplicationSQLError ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[SQL-1] 在节点A STOP REPLICA SQL_THREAD"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "STOP REPLICA SQL_THREAD; SHOW REPLICA STATUS\G"
+      register: sql_test_stop
+
+    - name: "[SQL-2] 确认SQL线程已停止"
+      debug:
+        msg:
+          - "节点A SQL线程状态: {{ sql_test_stop.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+
+    - name: "[SQL-3] 等待告警触发 (scrape 15s + for 1m + buffer = 80s)"
+      pause:
+        seconds: 80
+
+- name: =测试2= 检查 Prometheus + Alertmanager 告警
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: "[SQL-4] 查询 Prometheus Alerts"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: sql_prom_alerts
+      changed_when: false
+
+    - name: "[SQL-5] 显示 Prometheus 告警"
+      debug:
+        msg:
+          - "--- Prometheus ALERTS (firing only) ---"
+          - "{{ sql_prom_alerts.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | to_nice_json }}"
+
+    - name: "[SQL-6] 查询 Alertmanager"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: sql_am_alerts
+      changed_when: false
+
+    - name: "[SQL-7] Alertmanager 活跃告警"
+      debug:
+        msg:
+          - "--- Alertmanager ---"
+          - "告警数量: {{ sql_am_alerts.json | length }}"
+          - "{{ sql_am_alerts.json | to_nice_json }}"
+
+- name: "=== 测试2 恢复 ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[SQL-R1] 恢复 SQL_THREAD"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "START REPLICA SQL_THREAD;"
+      changed_when: false
+
+    - name: "[SQL-R2] 等待恢复"
+      pause:
+        seconds: 5
+
+    - name: "[SQL-R3] 确认SQL线程恢复"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: sql_restored
+      changed_when: false
+
+    - name: "[SQL-R4] SQL线程恢复状态"
+      debug:
+        msg:
+          - "IO: {{ sql_restored.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "SQL: {{ sql_restored.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "延迟: {{ sql_restored.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first }}s"
+
+- name: =测试2= 恢复后告警检查
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待告警解除
+      pause:
+        seconds: 20
+
+    - name: 确认告警已解除
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: sql_resolved
+      changed_when: false
+
+    - name: 恢复后状态
+      debug:
+        msg:
+          - "Prometheus firing: {{ sql_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length }}"
+          - "{{ '✅ GreatSQLReplicationSQLError 测试完成' if (sql_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length) == 0 else '⚠ 仍有告警' }}"
+
+- name: "=== 测试3: GreatSQLReplicationLag ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[LAG-1] 停止节点A IO_THREAD (积累延迟)"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "STOP REPLICA IO_THREAD;"
+      changed_when: false
+
+- name: "=== 测试3a: 在节点B产生大量写入 ==="
+  hosts: greatsql_node_b
+  gather_facts: false
+  tasks:
+    - name: "[LAG-2] 创建批量数据SQL文件 (目标: 延迟>2分钟)"
+      copy:
+        content: |
+          CREATE DATABASE IF NOT EXISTS ha_test;
+          USE ha_test;
+          CREATE TABLE IF NOT EXISTS bulk_data (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            data VARCHAR(2000)
+          ) ENGINE=InnoDB;
+          INSERT INTO bulk_data (data) VALUES (REPEAT('A', 1000));
+          INSERT INTO bulk_data (data) SELECT REPEAT('B', 1000) FROM bulk_data;
+          INSERT INTO bulk_data (data) SELECT REPEAT('C', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 2) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('D', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 4) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('E', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 8) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('F', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('G', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('H', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          -- 额外加倍数据量确保延迟>2分钟
+          INSERT INTO bulk_data (data) SELECT REPEAT('X', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 8) b;
+          SELECT COUNT(*) AS total_rows FROM bulk_data;
+        dest: /tmp/gen_bulk.sql
+        mode: '0644'
+
+    - name: "[LAG-3] 执行批量数据生成"
+      shell: "{{ greatsql_base_dir }}/bin/mysql -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock < /tmp/gen_bulk.sql"
+      register: lag_data_result
+
+    - name: "[LAG-4] 数据生成完成"
+      debug:
+        msg: "节点B批量数据: {{ lag_data_result.stdout_lines[-1] }} 行"
+
+- name: "=== 测试3b: 启动IO线程让延迟出现 ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[LAG-5] 启动节点A IO_THREAD (SQL需追赶大量数据)"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "START REPLICA IO_THREAD;"
+      changed_when: false
+
+    - name: "[LAG-6] 等5秒检查初始延迟"
+      pause:
+        seconds: 5
+
+    - name: "[LAG-7] 检查延迟状态"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: lag_initial
+      changed_when: false
+
+    - name: "[LAG-8] 初始延迟状态"
+      debug:
+        msg:
+          - "IO: {{ lag_initial.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "SQL: {{ lag_initial.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "当前延迟: {{ lag_initial.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first }}s"
+
+- name: =测试3= 中途检查 Prometheus (延迟存在期间)
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: "[LAG-9] 等待告警触发窗口 (scrape 15s + for 2m + 30s = 165s)"
+      pause:
+        seconds: 165
+
+    - name: "[LAG-10] 查询 Prometheus Alerts"
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: lag_prom_alerts
+      changed_when: false
+
+    - name: "[LAG-11] Prometheus 告警 (firing only)"
+      debug:
+        msg:
+          - "--- Prometheus ALERTS (firing) ---"
+          - "{{ lag_prom_alerts.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | to_nice_json }}"
+
+    - name: "[LAG-12] 查询 Alertmanager"
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: lag_am_alerts
+      changed_when: false
+
+    - name: "[LAG-13] Alertmanager 活跃告警"
+      debug:
+        msg:
+          - "--- Alertmanager ---"
+          - "告警数量: {{ lag_am_alerts.json | length }}"
+          - "{{ lag_am_alerts.json | to_nice_json }}"
+
+- name: "=== 测试3c: 等待延迟消除 ==="
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: "[LAG-14] 等待SQL线程追平"
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: lag_final
+      changed_when: false
+      retries: 20
+      delay: 15
+      until: (lag_final.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first | int) == 0
+
+    - name: "[LAG-15] 延迟已追平"
+      debug:
+        msg: "节点A 延迟已归零 ✅"
+
+- name: =测试3= 恢复后告警检查
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待告警解除
+      pause:
+        seconds: 20
+
+    - name: 确认所有告警解除
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: lag_resolved
+      changed_when: false
+
+    - name: 恢复后状态
+      debug:
+        msg:
+          - "Prometheus firing: {{ lag_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length }}"
+          - "{{ '✅ GreatSQLReplicationLag 测试完成' if (lag_resolved.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length) == 0 else '⚠ 仍有告警' }}"
+
+    - name: 查询 Alertmanager 最终状态
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: lag_final_am
+      changed_when: false
+
+    - name: 最终 Alertmanager
+      debug:
+        msg:
+          - "Alertmanager 活跃: {{ lag_final_am.json | length }}"
+          - "{{ '✅ 所有告警已解除' if lag_final_am.json | length == 0 else '⚠ 仍有活跃告警: ' + lag_final_am.json | to_nice_json }}"
+
+- name: 清理测试数据
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 清理 ha_test 库
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "DROP DATABASE IF EXISTS ha_test;"
+      changed_when: false
+      when: auto_cleanup | default(false) | bool

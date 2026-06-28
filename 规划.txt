@@ -1,0 +1,24 @@
+GreatSQL 双主复制集群部署项目
+================================
+
+集群架构:
+  - 192.168.10.202 (主A, server_id=3320)  <-->  192.168.10.203 (主B, server_id=3330)
+  - 双主双向复制: 每个节点既是 master 又是 slave
+  - 使用 replicate_server_mode=1 防止复制回路
+  - GTID 自动定位, 秒级切换
+
+技术要点:
+  1. log_slave_updates=ON (关键: 让对端变更也能在本端产生 binlog)
+  2. replicate_server_mode=1 (防止无限回环)
+  3. auto_increment_increment=2 (避免自增ID冲突)
+  4. GTID + MASTER_AUTO_POSITION=1 (自动定位)
+  5. 监控: Prometheus + Grafana + Alertmanager
+
+日常切换流程:
+  # 主A -> 主B 计划切换
+  1. 主A: SET GLOBAL read_only=ON;  查看 SHOW REPLICA STATUS 确认 Seconds_Behind_Source=0
+  2. 主B: SET GLOBAL read_only=OFF; (应用现在写主B)
+  3. 待升级维护完成后恢复
+
+部署:
+  ansible-playbook -i inventory.ini playbooks/site.yml

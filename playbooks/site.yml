@@ -1,0 +1,8 @@
+---
+# ============================================================
+# Playbook: 一键完整部署 (集群 + 备份 + 监控)
+# 用法: ansible-playbook -i inventory.ini playbooks/site.yml
+# ============================================================
+- import_playbook: deploy_cluster.yml
+- import_playbook: deploy_backup.yml
+- import_playbook: deploy_monitoring.yml

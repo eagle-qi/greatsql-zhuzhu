@@ -1,0 +1,34 @@
+#!/bin/bash
+# ============================================================
+# GreatSQL 备份清理脚本 - 双主复制
+# 由 Ansible 自动生成
+# ============================================================
+set -e
+
+BACKUP_DIR="{{ backup_dir }}"
+FULL_DIR="${BACKUP_DIR}/full"
+BINLOG_DIR="${BACKUP_DIR}/binlog"
+RETENTION_DAYS={{ backup_retention_days }}
+LOG_FILE="${BACKUP_DIR}/logs/cleanup.log"
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] 开始清理过期备份" | tee -a "${LOG_FILE}"
+
+# 清理过期全量备份
+if [ -d "${FULL_DIR}" ]; then
+    DELETED_COUNT=$(find "${FULL_DIR}" -maxdepth 1 -type d -mtime +${RETENTION_DAYS} | wc -l)
+    find "${FULL_DIR}" -maxdepth 1 -type d -mtime +${RETENTION_DAYS} -exec rm -rf {} \; 2>/dev/null
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 清理全量备份: ${DELETED_COUNT} 个" | tee -a "${LOG_FILE}"
+fi
+
+# 清理过期 binlog 备份
+if [ -d "${BINLOG_DIR}" ]; then
+    BINLOG_DELETED=$(find "${BINLOG_DIR}" -maxdepth 1 -type f -name "binlog.*" -mtime +${RETENTION_DAYS} | wc -l)
+    find "${BINLOG_DIR}" -maxdepth 1 -type f -name "binlog.*" -mtime +${RETENTION_DAYS} -delete 2>/dev/null
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 清理 binlog: ${BINLOG_DELETED} 个" | tee -a "${LOG_FILE}"
+fi
+
+# 显示磁盘用量
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] 备份目录使用情况:" | tee -a "${LOG_FILE}"
+du -sh "${BACKUP_DIR}" | tee -a "${LOG_FILE}"
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] 清理完成" | tee -a "${LOG_FILE}"

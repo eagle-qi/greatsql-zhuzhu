@@ -1,0 +1,216 @@
+---
+# ============================================================
+# Playbook: 仅测试 GreatSQLReplicationLag
+# ============================================================
+
+- name: 0. 检查当前复制状态
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: pre_check
+      changed_when: false
+
+    - name: 显示初始状态
+      debug:
+        msg: "{{ pre_check.stdout_lines | select('match', '.*(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source).*') }}"
+
+- name: "步骤1: 停止节点A IO_THREAD"
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: STOP REPLICA IO_THREAD
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "STOP REPLICA IO_THREAD;"
+      changed_when: false
+
+- name: "步骤2: 在节点B生成大量数据"
+  hosts: greatsql_node_b
+  gather_facts: false
+  tasks:
+    - name: 清理旧数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "DROP DATABASE IF EXISTS ha_test;"
+      changed_when: false
+
+    - name: 创建数据生成SQL文件
+      copy:
+        content: |
+          CREATE DATABASE IF NOT EXISTS ha_test;
+          USE ha_test;
+          CREATE TABLE IF NOT EXISTS bulk_data (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            data VARCHAR(2000)
+          ) ENGINE=InnoDB;
+          INSERT INTO bulk_data (data) VALUES (REPEAT('A', 1000));
+          INSERT INTO bulk_data (data) SELECT REPEAT('B', 1000) FROM bulk_data;
+          INSERT INTO bulk_data (data) SELECT REPEAT('C', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 2) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('D', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 4) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('E', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 8) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('F', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('G', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          INSERT INTO bulk_data (data) SELECT REPEAT('H', 1000) FROM bulk_data a CROSS JOIN (SELECT 1 FROM bulk_data LIMIT 16) b;
+          SELECT COUNT(*) AS total_rows FROM bulk_data;
+        dest: /tmp/gen_bulk.sql
+        mode: '0644'
+
+    - name: 执行数据生成
+      shell: "{{ greatsql_base_dir }}/bin/mysql -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock < /tmp/gen_bulk.sql"
+      register: lag_data_result
+
+    - name: 分批追加数据 (每批50万行, 共3批)
+      shell: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        ha_test -e "INSERT INTO bulk_data (data) SELECT REPEAT('E', 1000) FROM bulk_data LIMIT 500000;"
+      register: extra_batch
+      changed_when: false
+      with_sequence: count=3
+
+    - name: 统计总行数
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SELECT COUNT(*) FROM ha_test.bulk_data;"
+      register: total_count
+      changed_when: false
+
+    - name: 数据生成完成
+      debug:
+        msg: "节点B数据总行数: {{ total_count.stdout_lines[-1] }}"
+
+    - name: 数据生成完成
+      debug:
+        msg: "节点B数据行数: {{ lag_data_result.stdout_lines[-1] }}"
+
+- name: "步骤3: 启动节点A IO_THREAD, 累计延迟"
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 清理旧数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "DROP DATABASE IF EXISTS ha_test;"
+      changed_when: false
+      ignore_errors: true
+
+    - name: START REPLICA IO_THREAD
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "START REPLICA IO_THREAD;"
+      changed_when: false
+
+    - name: 等5秒检查初始延迟
+      pause:
+        seconds: 5
+
+    - name: 检查延迟
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: lag_initial
+      changed_when: false
+
+    - name: 初始延迟
+      debug:
+        msg:
+          - "IO: {{ lag_initial.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "SQL: {{ lag_initial.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "延迟: {{ lag_initial.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first }}s"
+
+- name: "步骤4: 等待告警触发并检查"
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待告警窗口 (scrape 15s + for 2m + 30s = 165s)
+      pause:
+        seconds: 165
+
+    - name: 查询 Prometheus Alerts
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: lag_prom
+      changed_when: false
+
+    - name: Prometheus ALERTS (firing only)
+      debug:
+        msg:
+          - "--- Prometheus ---"
+          - "{{ lag_prom.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | to_nice_json }}"
+
+    - name: 查询 Alertmanager
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: lag_am
+      changed_when: false
+
+    - name: Alertmanager 告警
+      debug:
+        msg:
+          - "--- Alertmanager ({{ lag_am.json | length }} 条) ---"
+          - "{{ lag_am.json | to_nice_json }}"
+
+- name: "步骤5: 等待延迟消除"
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 等待追平
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: lag_final
+      changed_when: false
+      retries: 30
+      delay: 15
+      until: (lag_final.stdout | regex_search('Seconds_Behind_Source:\\s+(\\d+)', '\\1') | first | int) == 0
+
+    - name: 延迟已归零
+      debug:
+        msg: "✅ 延迟归零, 数据追平"
+
+- name: "步骤6: 最终检查"
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待告警解除
+      pause:
+        seconds: 20
+
+    - name: 确认告警解除
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: final_check
+      changed_when: false
+
+    - name: 最终状态
+      debug:
+        msg:
+          - "Prometheus firing: {{ final_check.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | length }}"
+          - "✅ GreatSQLReplicationLag 测试完成"
+
+- name: 清理
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 清理数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "DROP DATABASE IF EXISTS ha_test;"
+      changed_when: false
+      when: auto_cleanup | default(false) | bool

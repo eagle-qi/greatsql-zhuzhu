@@ -1,0 +1,28 @@
+global:
+  resolve_timeout: 5m
+  smtp_smarthost: '{{ alertmanager_smtp_host }}:{{ alertmanager_smtp_port }}'
+  smtp_from: '{{ alertmanager_smtp_from }}'
+  smtp_auth_username: '{{ alertmanager_smtp_from }}'
+  smtp_auth_password: ''
+  smtp_require_tls: true
+
+route:
+  group_by: ['alertname', 'instance']
+  group_wait: 10s
+  group_interval: 10s
+  repeat_interval: 4h
+  receiver: 'dba-team'
+
+receivers:
+  - name: 'dba-team'
+    email_configs:
+      - to: '{{ alertmanager_smtp_to }}'
+        headers:
+          Subject: '[GreatSQL Dual-Master Alert] {{ "{{" }} .GroupLabels.alertname {{ "}}" }}'
+
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'
+    equal: ['instance']

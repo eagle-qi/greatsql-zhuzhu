@@ -1,0 +1,89 @@
+---
+# ============================================================
+# Role: greatsql_install — 安装 GreatSQL 8.4.4-4 (双主复制)
+# 功能: 下载/解压 GreatSQL 二进制包, 创建软链接, 配置 systemd
+# ============================================================
+
+- name: 检查 GreatSQL 是否已安装
+  stat:
+    path: "{{ greatsql_base_dir }}/bin/mysqld"
+  register: mysqld_binary
+
+- name: 下载 GreatSQL 安装包 (若未安装)
+  get_url:
+    url: "{{ greatsql_download_url }}"
+    dest: "/tmp/{{ greatsql_tarball }}"
+    timeout: 600
+    validate_certs: false
+  when: not mysqld_binary.stat.exists
+  register: download_result
+  retries: 3
+  delay: 10
+  until: download_result is succeeded
+
+- name: 解压 GreatSQL 安装包
+  unarchive:
+    src: "/tmp/{{ greatsql_tarball }}"
+    dest: /usr/local
+    remote_src: true
+    owner: root
+    group: root
+  when: not mysqld_binary.stat.exists
+
+- name: 设置安装目录权限
+  file:
+    path: "{{ greatsql_base_dir }}"
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    recurse: true
+  when: not mysqld_binary.stat.exists
+
+- name: 创建 bin 目录软链接
+  file:
+    src: "{{ greatsql_base_dir }}/bin"
+    dest: /usr/local/greatsql
+    state: link
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+  ignore_errors: true
+
+- name: 添加 GreatSQL 到 PATH
+  copy:
+    content: |
+      # GreatSQL PATH
+      export PATH={{ greatsql_base_dir }}/bin:$PATH
+      export GREATSQL_HOME={{ greatsql_base_dir }}
+    dest: /etc/profile.d/greatsql.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: 生成 my.cnf 配置文件 (双主复制)
+  template:
+    src: my.cnf.j2
+    dest: "{{ mysql_config_file }}"
+    owner: "{{ greatsql_user }}"
+    group: "{{ greatsql_group }}"
+    mode: "0644"
+  register: mycnf_result
+
+- name: 创建 systemd 服务文件
+  template:
+    src: mysqld.service.j2
+    dest: "{{ mysql_service_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: systemd_result
+
+- name: 重载 systemd 配置
+  systemd:
+    daemon_reload: true
+  when: systemd_result is changed
+
+- name: 清理临时安装包
+  file:
+    path: "/tmp/{{ greatsql_tarball }}"
+    state: absent
+  when: download_result is succeeded
+  ignore_errors: true

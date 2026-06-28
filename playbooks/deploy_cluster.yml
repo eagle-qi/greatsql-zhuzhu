@@ -1,0 +1,104 @@
+---
+# ============================================================
+# Playbook: 一键部署 GreatSQL 双主复制集群
+# 节点: greatsql_node_a (192.168.10.202) <-> greatsql_node_b (192.168.10.203)
+# 用法: ansible-playbook -i inventory.ini playbooks/deploy_cluster.yml
+# ============================================================
+
+- name: 1. 通用环境准备（所有节点）
+  hosts: greatsql_cluster
+  gather_facts: true
+  roles:
+    - role: greatsql_common
+  tags:
+    - common
+    - prepare
+
+- name: 2. 安装 GreatSQL（所有节点）
+  hosts: greatsql_cluster
+  gather_facts: true
+  roles:
+    - role: greatsql_install
+  tags:
+    - install
+
+- name: 3. 初始化数据库并配置双主复制（逐个执行）
+  hosts: greatsql_cluster
+  gather_facts: true
+  serial: 1
+  roles:
+    - role: greatsql_repl
+  tags:
+    - repl
+    - init
+
+- name: 4. 验证双主复制状态 - 节点A
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 检查节点A复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: node_a_status
+      changed_when: false
+
+    - name: 显示节点A复制状态
+      debug:
+        msg:
+          - "╔═══════════════════════════════════════════════════════╗"
+          - "║ 节点A (192.168.10.202) -> 节点B (192.168.10.203)    ║"
+          - "╠═══════════════════════════════════════════════════════╣"
+          - "{{ node_a_status.stdout_lines | select('match', '.*(Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Source_Host|Source_Port).*') }}"
+          - "╚═══════════════════════════════════════════════════════╝"
+
+- name: 5. 验证双主复制状态 - 节点B
+  hosts: greatsql_node_b
+  gather_facts: false
+  tasks:
+    - name: 检查节点B复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: node_b_status
+      changed_when: false
+
+    - name: 显示节点B复制状态
+      debug:
+        msg:
+          - "╔═══════════════════════════════════════════════════════╗"
+          - "║ 节点B (192.168.10.203) -> 节点A (192.168.10.202)    ║"
+          - "╠═══════════════════════════════════════════════════════╣"
+          - "{{ node_b_status.stdout_lines | select('match', '.*(Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source|Source_Host|Source_Port).*') }}"
+          - "╚═══════════════════════════════════════════════════════╝"
+
+- name: 6. 部署完成 - 输出摘要
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: 显示集群信息
+      debug:
+        msg:
+          - ""
+          - "╔═══════════════════════════════════════════════════════════╗"
+          - "║   GreatSQL {{ greatsql_version }} 双主复制集群部署完成                ║"
+          - "╠═══════════════════════════════════════════════════════════╣"
+          - "║  架构: 双主双向复制 (主A <-> 主B)                       ║"
+          - "║  主A: {{ node_a_ip }}:{{ greatsql_port }} (server_id={{ hostvars[groups['greatsql_node_a'][0]]['server_id'] }})                       ║"
+          - "║  主B: {{ node_b_ip }}:{{ greatsql_port }} (server_id={{ hostvars[groups['greatsql_node_b'][0]]['server_id'] }})                       ║"
+          - "║  防回路: replicate_server_mode={{ replicate_server_mode }}                                   ║"
+          - "║  root 密码: {{ mysql_root_password }}                                  ║"
+          - "║  复制用户: {{ replication_user }} / {{ replication_password }}                      ║"
+          - "╠═══════════════════════════════════════════════════════════╣"
+          - "║  验证命令:                                                ║"
+          - "║    mysql -h {{ node_a_ip }} -uroot -p -e 'SHOW REPLICA STATUS\\G'  ║"
+          - "║    mysql -h {{ node_b_ip }} -uroot -p -e 'SHOW REPLICA STATUS\\G'  ║"
+          - "╠═══════════════════════════════════════════════════════════╣"
+          - "║  日常切换 (主A -> 主B):                                   ║"
+          - "║    1. 主A: SET GLOBAL read_only=ON                       ║"
+          - "║    2. 确认 SHOW REPLICA STATUS\\G Seconds_Behind_Source=0 ║"
+          - "║    3. 主B: SET GLOBAL read_only=OFF                      ║"
+          - "╚═══════════════════════════════════════════════════════════╝"
+          - ""

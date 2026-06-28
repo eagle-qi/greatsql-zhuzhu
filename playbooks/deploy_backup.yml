@@ -1,0 +1,12 @@
+---
+# ============================================================
+# Playbook: 部署备份系统 (节点A)
+# 用法: ansible-playbook -i inventory.ini playbooks/deploy_backup.yml
+# ============================================================
+- name: 部署备份系统 (仅在节点A)
+  hosts: greatsql_node_a
+  gather_facts: true
+  roles:
+    - role: backup
+  tags:
+    - backup

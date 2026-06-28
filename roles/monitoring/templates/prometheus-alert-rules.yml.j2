@@ -1,0 +1,90 @@
+groups:
+  - name: greatsql_dual_master
+    rules:
+      # 节点宕机告警
+      - alert: GreatSQLNodeDown
+        expr: mysql_up == 0 or mysql_global_status_uptime < 30
+        for: 30s
+        labels:
+          severity: critical
+          service: greatsql
+        annotations:
+          summary: "GreatSQL 双主节点 {{ '{{' }} $labels.instance {{ '}}' }} 宕机"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 已停止运行超过 30 秒"
+
+      # 复制 IO 线程异常
+      - alert: GreatSQLReplicationIOError
+        expr: mysql_slave_status_replica_io_running == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: greatsql
+        annotations:
+          summary: "复制IO线程异常 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 复制 IO 线程已停止"
+
+      # 复制 SQL 线程异常
+      - alert: GreatSQLReplicationSQLError
+        expr: mysql_slave_status_replica_sql_running == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: greatsql
+        annotations:
+          summary: "复制SQL线程异常 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 复制 SQL 线程已停止"
+
+      # 复制延迟告警
+      - alert: GreatSQLReplicationLag
+        expr: mysql_slave_status_seconds_behind_source > 10
+        for: 2m
+        labels:
+          severity: warning
+          service: greatsql
+        annotations:
+          summary: "双主复制延迟 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 复制延迟 {{ '{{' }} $value {{ '}}' }} 秒"
+
+      # 连接数过高
+      - alert: GreatSQLTooManyConnections
+        expr: mysql_global_status_threads_connected / mysql_global_variables_max_connections * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: greatsql
+        annotations:
+          summary: "GreatSQL 连接数过高 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 连接数达到 {{ '{{' }} $value | humanize {{ '}}' }}%"
+
+      # 磁盘使用率
+      - alert: GreatSQLDiskUsage
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/data"} / node_filesystem_size_bytes{mountpoint="/data"}) * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "磁盘使用率过高 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 磁盘 /data 使用率 {{ '{{' }} $value | humanize {{ '}}' }}%"
+
+      # CPU 使用率
+      - alert: GreatSQLHighCPU
+        expr: 100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+        for: 5m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "CPU 使用率过高 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} CPU 使用率 {{ '{{' }} $value | humanize {{ '}}' }}%"
+
+      # 内存使用率
+      - alert: GreatSQLHighMemory
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+          service: infrastructure
+        annotations:
+          summary: "内存使用率过高 {{ '{{' }} $labels.instance {{ '}}' }}"
+          description: "节点 {{ '{{' }} $labels.instance {{ '}}' }} 内存使用率 {{ '{{' }} $value | humanize {{ '}}' }}%"

@@ -1,0 +1,277 @@
+---
+# ============================================================
+# Playbook: 双主复制高可用测试
+# 验证: 数据同步, 故障切换, 恢复重建
+# 用法: ansible-playbook -i inventory.ini playbooks/ha_test.yml
+# ============================================================
+
+- name: 1. 测试前检查 - 确认双主复制正常
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 检查复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: pre_check
+      changed_when: false
+
+    - name: 显示初始状态
+      debug:
+        msg: "{{ pre_check.stdout_lines | select('match', '.*(Source_Host|Replica_IO_Running|Replica_SQL_Running|Seconds_Behind_Source).*') }}"
+
+- name: 2. 在主A创建测试数据
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 创建测试库和表
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "
+        CREATE DATABASE IF NOT EXISTS ha_test;
+        USE ha_test;
+        CREATE TABLE IF NOT EXISTS test_repl (
+          id INT AUTO_INCREMENT PRIMARY KEY,
+          src_host VARCHAR(100),
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO test_repl (src_host) VALUES ('node_a_test_1');
+        INSERT INTO test_repl (src_host) VALUES ('node_a_test_2');
+        INSERT INTO test_repl (src_host) VALUES ('node_a_test_3');
+        SELECT COUNT(*) FROM test_repl;
+        "
+
+    - name: 等待同步
+      pause:
+        seconds: 3
+
+- name: 3. 在主B验证数据同步
+  hosts: greatsql_node_b
+  gather_facts: false
+  tasks:
+    - name: 验证数据已同步到主B
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SELECT COUNT(*) AS total_rows FROM ha_test.test_repl;"
+      register: sync_check
+      changed_when: false
+
+    - name: 显示同步结果
+      debug:
+        msg: "主B 数据行数: {{ sync_check.stdout_lines[-1] }} (预期 3, 实际 {{ '✓ 一致' if sync_check.stdout_lines[-1] == '3' else '✗ 不一致' }})"
+
+- name: 4. 双向写测试 - 主A写, 主B写, 验证互相同步
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 主A 写入数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "INSERT INTO ha_test.test_repl (src_host) VALUES ('node_a_bidirect_test');"
+      when: "'greatsql_node_a' in group_names"
+
+    - name: 主B 写入数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "INSERT INTO ha_test.test_repl (src_host) VALUES ('node_b_bidirect_test');"
+      when: "'greatsql_node_b' in group_names"
+
+    - name: 等待双向同步
+      pause:
+        seconds: 5
+
+    - name: 检查数据一致性
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SELECT COUNT(*) AS total, src_host FROM ha_test.test_repl GROUP BY src_host ORDER BY src_host;"
+      register: bidirect_result
+      changed_when: false
+
+    - name: 显示双向同步结果
+      debug:
+        msg: "{{ ansible_host }} 数据: {{ bidirect_result.stdout_lines }}"
+
+- name: 5. 故障模拟 - 停止主A (模拟主A宕机)
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 停止主A mysqld
+      systemd:
+        name: "{{ mysql_service_name }}"
+        state: stopped
+
+- name: 6. 主B 继续写入 (验证主B仍可正常工作)
+  hosts: greatsql_node_b
+  gather_facts: false
+  tasks:
+    - name: 主B 写入测试数据
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "
+        INSERT INTO ha_test.test_repl (src_host) VALUES ('failover_test_1');
+        INSERT INTO ha_test.test_repl (src_host) VALUES ('failover_test_2');
+        SELECT COUNT(*) AS total_rows FROM ha_test.test_repl;
+        "
+      register: failover_result
+
+    - name: 故障期间主B写入结果
+      debug:
+        msg: "故障期间主B写入完成，共 {{ failover_result.stdout_lines[-1] }} 行"
+
+- name: 6b. 等待告警触发 (GreatSQLNodeDown 需 30s)
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待 65 秒 (scrape 15s + for 30s + group_wait 10s + buffer)
+      pause:
+        seconds: 65
+
+    - name: 检查 Prometheus Alerts (告警规则状态)
+      uri:
+        url: "http://localhost:9090/api/v1/alerts"
+        return_content: true
+      register: prom_alerts
+      changed_when: false
+
+    - name: 显示 Prometheus 告警规则状态
+      debug:
+        msg:
+          - "--- Prometheus 告警规则状态 ---"
+          - "{{ prom_alerts.json.data.alerts | selectattr('state', 'equalto', 'firing') | list | to_nice_json }}"
+
+    - name: 检查 Alertmanager 告警
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: alerts_check
+      changed_when: false
+
+    - name: 显示故障期间告警
+      debug:
+        msg:
+          - "=========================================="
+          - "  ⚠  Alertmanager 告警状态 (节点A宕机后)"
+          - "=========================================="
+          - "{{ alerts_check.json | to_nice_json }}"
+
+- name: 7. 恢复主A并验证数据追赶
+  hosts: greatsql_node_a
+  gather_facts: false
+  tasks:
+    - name: 启动主A mysqld
+      systemd:
+        name: "{{ mysql_service_name }}"
+        state: started
+
+    - name: 等待 MySQL 完全启动
+      pause:
+        seconds: 5
+
+    - name: 启动主A复制线程 (skip_replica_start=ON 时不自动启动)
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "START REPLICA;"
+      changed_when: false
+      ignore_errors: true
+
+    - name: 等待主A数据追赶
+      pause:
+        seconds: 10
+
+    - name: 检查主A复制状态
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SHOW REPLICA STATUS\G"
+      register: recovery_status
+      changed_when: false
+
+    - name: 验证主A数据完整性
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SELECT COUNT(*) AS total_rows FROM ha_test.test_repl;"
+      register: recovery_data
+      changed_when: false
+
+    - name: 恢复验证结果
+      debug:
+        msg:
+          - "复制IO: {{ recovery_status.stdout | regex_search('Replica_IO_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "复制SQL: {{ recovery_status.stdout | regex_search('Replica_SQL_Running:\\s+(\\w+)', '\\1') | first }}"
+          - "主A 恢复后总行数: {{ recovery_data.stdout_lines[-1] }}"
+
+- name: 8. 最终验证 - 两端数据完全一致
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 验证两端数据一致性
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "SELECT COUNT(*) FROM ha_test.test_repl;"
+      register: final_count
+      changed_when: false
+
+    - name: 最终结果
+      debug:
+        msg:
+          - "=========================================="
+          - "  HA 测试完成"
+          - "  {{ ansible_host }} 最终行数: {{ final_count.stdout_lines[-1] }}"
+          - "=========================================="
+
+- name: 8b. 恢复后检查告警是否消除
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 等待 15 秒让 Prometheus 重新采集
+      pause:
+        seconds: 15
+
+    - name: 检查 Alertmanager 告警 (恢复后应清除)
+      uri:
+        url: "http://localhost:9093/api/v2/alerts"
+        return_content: true
+      register: alerts_after_recovery
+      changed_when: false
+
+    - name: 显示恢复后告警状态
+      debug:
+        msg:
+          - "=========================================="
+          - "  ✅ Alertmanager 告警状态 (节点A恢复后)"
+          - "=========================================="
+          - "{{ alerts_after_recovery.json | to_nice_json }}"
+
+    - name: 判断告警是否消除
+      debug:
+        msg: "{{ '✅ 告警已消除' if alerts_after_recovery.json | length == 0 else '⚠ 仍有活跃告警' }}"
+
+- name: 9. 清理测试数据
+  hosts: greatsql_cluster
+  gather_facts: false
+  tasks:
+    - name: 确认是否清理
+      pause:
+        prompt: "是否清理测试数据? (yes/no)"
+      register: confirm_cleanup
+      when: not (auto_cleanup | default(false) | bool)
+
+    - name: 清理测试库
+      command: >
+        {{ greatsql_base_dir }}/bin/mysql
+        -u root -p'{{ mysql_root_password }}' -S {{ greatsql_run_dir }}/mysql.sock
+        -e "DROP DATABASE IF EXISTS ha_test;"
+      when: >-
+        (auto_cleanup | default(false) | bool)
+        or
+        (confirm_cleanup.user_input is defined and confirm_cleanup.user_input | lower == 'yes')

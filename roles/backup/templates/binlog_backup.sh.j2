@@ -1,0 +1,40 @@
+#!/bin/bash
+# ============================================================
+# GreatSQL Binlog 备份脚本 - 双主复制
+# 由 Ansible 自动生成
+# ============================================================
+set -e
+
+BINLOG_BACKUP_DIR="{{ backup_dir }}/binlog"
+DATA_DIR="{{ greatsql_data_dir }}"
+MYSQL_USER="root"
+MYSQL_PASSWORD="{{ mysql_root_password }}"
+MYSQL_PORT="{{ greatsql_port }}"
+MYSQL_SOCKET="{{ greatsql_run_dir }}/mysql.sock"
+
+mkdir -p "${BINLOG_BACKUP_DIR}"
+
+# 获取当前 binlog 文件列表
+CURRENT_BINLOGS=$(mysql -u"${MYSQL_USER}" -p"${MYSQL_PASSWORD}" \
+    -P"${MYSQL_PORT}" -S"${MYSQL_SOCKET}" \
+    -e "SHOW BINARY LOGS;" -N 2>/dev/null | awk '{print $1}')
+
+if [ -z "${CURRENT_BINLOGS}" ]; then
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] 无法获取 binlog 列表"
+    exit 0
+fi
+
+# 复制每个 binlog 文件
+for binlog_file in ${CURRENT_BINLOGS}; do
+    if [ -f "${DATA_DIR}/${binlog_file}" ]; then
+        rsync -av "${DATA_DIR}/${binlog_file}" "${BINLOG_BACKUP_DIR}/" 2>/dev/null
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] 已备份 binlog: ${binlog_file}"
+    fi
+done
+
+# 备份 binlog index 文件
+if [ -f "${DATA_DIR}/binlog.index" ]; then
+    cp "${DATA_DIR}/binlog.index" "${BINLOG_BACKUP_DIR}/binlog.index"
+fi
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Binlog 备份完成"

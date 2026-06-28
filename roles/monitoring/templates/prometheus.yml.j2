@@ -1,0 +1,39 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  scrape_timeout: 10s
+
+# 告警规则
+rule_files:
+  - /etc/prometheus/rules/*.yml
+
+# Alertmanager
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+# 采集配置
+scrape_configs:
+  # Prometheus 自身
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # MySQL Exporter (容器均在 monitor 主机运行, network_mode=host)
+  - job_name: 'mysql_exporter'
+    static_configs:
+{% for host in groups['greatsql_cluster'] %}
+      - targets: ['{{ monitor_ip }}:{{ mysqld_exporter_port + loop.index0 }}']
+        labels:
+          instance: '{{ host }}'
+{% endfor %}
+
+  # Node Exporter (所有节点: monitor + 两个双主节点)
+  - job_name: 'node_exporter'
+    static_configs:
+      - targets:
+          - '{{ monitor_ip }}:{{ node_exporter_port }}'
+          - '{{ node_a_ip }}:{{ node_exporter_port }}'
+          - '{{ node_b_ip }}:{{ node_exporter_port }}'

@@ -1,0 +1,82 @@
+---
+# ============================================================
+# Playbook: cleanup_monitor.yml
+# 完全清除监控主机上 Docker 监控栈
+# 注意: 仅清理容器、卷、网络和配置文件，保留 Docker 镜像
+#       下次部署时无需重新拉取镜像
+# 用法: ansible-playbook -i inventory.ini playbooks/cleanup_monitor.yml
+# ============================================================
+
+- name: 1. 停止并移除监控容器
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 停止 docker-compose 服务
+      shell: |
+        if [ -f {{ monitor_data_dir }}/docker-compose.yml ]; then
+          cd {{ monitor_data_dir }} && docker compose down -v --remove-orphans 2>/dev/null || true
+        fi
+      changed_when: false
+      failed_when: false
+
+    - name: 强制停止所有监控容器
+      shell: |
+        docker stop {{ docker_prometheus_container }} {{ docker_grafana_container }} {{ docker_alertmanager_container }} 2>/dev/null || true
+        docker rm {{ docker_prometheus_container }} {{ docker_grafana_container }} {{ docker_alertmanager_container }} 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 2. 删除监控数据和配置
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 删除监控配置目录
+      file:
+        path: "{{ monitor_data_dir }}"
+        state: absent
+
+    - name: 清理 Docker 孤儿网络
+      shell: docker network prune -f 2>/dev/null || true
+      changed_when: false
+      failed_when: false
+
+- name: 3. 停止 Node Exporter
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 停止 Node Exporter 服务
+      systemd:
+        name: "{{ node_exporter_service_name }}"
+        state: stopped
+        enabled: false
+      ignore_errors: true
+
+    - name: 删除 Node Exporter systemd 服务
+      file:
+        path: "{{ node_exporter_service_path }}"
+        state: absent
+      ignore_errors: true
+
+    - name: 重载 systemd
+      systemd:
+        daemon_reload: true
+
+- name: 4. 最终验证
+  hosts: monitor
+  gather_facts: false
+  tasks:
+    - name: 确认清理完成
+      shell: |
+        echo "=== 容器检查 ==="
+        docker ps -a 2>/dev/null | grep -E '{{ docker_prometheus_container }}|{{ docker_grafana_container }}|{{ docker_alertmanager_container }}' && echo "  ✗ 仍有监控容器" || echo "  ✓ 监控容器已清除"
+        echo "=== 目录检查 ==="
+        [ -d {{ monitor_data_dir }} ] && echo "  ✗ 目录仍存在" || echo "  ✓ 目录已清除"
+        echo "=== Node Exporter ==="
+        systemctl is-active {{ node_exporter_service_name }} 2>/dev/null && echo "  ✗ Node Exporter 仍在运行" || echo "  ✓ Node Exporter 已停止"
+      register: cleanup_check
+      changed_when: false
+      failed_when: false
+
+    - name: 显示清理结果
+      debug:
+        msg: "{{ cleanup_check.stdout_lines }}"

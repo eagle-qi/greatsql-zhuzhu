@@ -1,0 +1,4 @@
+---
+- name: run backup
+  command: /usr/local/bin/xtrabackup_full.sh
+  listen: execute_backup

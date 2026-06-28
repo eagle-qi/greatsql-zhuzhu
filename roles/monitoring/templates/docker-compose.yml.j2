@@ -1,0 +1,79 @@
+version: "3.8"
+
+services:
+  prometheus:
+    image: prom/prometheus:{{ prometheus_version }}
+    container_name: {{ docker_prometheus_container }}
+    restart: unless-stopped
+    ports:
+      - "{{ prometheus_port }}:9090"
+    volumes:
+      - {{ monitor_data_dir }}/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - {{ monitor_data_dir }}/prometheus/rules:/etc/prometheus/rules:ro
+      - {{ monitor_data_dir }}/prometheus/data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time={{ prometheus_retention }}'
+      - '--web.enable-lifecycle'
+      - '--web.enable-admin-api'
+    networks:
+      - monitor_net
+
+  grafana:
+    image: grafana/grafana:{{ grafana_version }}
+    container_name: {{ docker_grafana_container }}
+    restart: unless-stopped
+    ports:
+      - "{{ grafana_port }}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD={{ grafana_admin_password }}
+    volumes:
+      - {{ monitor_data_dir }}/grafana/data:/var/lib/grafana
+      - {{ monitor_data_dir }}/grafana/provisioning:/etc/grafana/provisioning
+      - {{ monitor_data_dir }}/grafana/dashboards:/var/lib/grafana/dashboards
+    networks:
+      - monitor_net
+    depends_on:
+      - prometheus
+
+  # MySQL Exporter - 采集每个双主节点指标
+{% for host in groups['greatsql_cluster'] %}
+  mysqld_exporter_{{ loop.index }}:
+    image: prom/mysqld-exporter:{{ mysqld_exporter_version }}
+    container_name: mysqld_exporter_{{ loop.index }}
+    restart: unless-stopped
+    network_mode: host
+    user: "0:0"
+    volumes:
+      - {{ monitor_data_dir }}/mysqld_exporter_{{ loop.index }}/.my.cnf:/etc/.my.cnf:ro
+    command:
+      - '--config.my-cnf=/etc/.my.cnf'
+      - '--mysqld.address={{ host }}:{{ greatsql_port }}'
+      - '--collect.global_status'
+      - '--collect.global_variables'
+      - '--collect.slave_status'
+      - '--collect.info_schema.processlist'
+      - '--collect.info_schema.innodb_metrics'
+      - '--web.listen-address=:{{ mysqld_exporter_port + loop.index0 }}'
+{% endfor %}
+
+  alertmanager:
+    image: prom/alertmanager:{{ alertmanager_version }}
+    container_name: {{ docker_alertmanager_container }}
+    restart: unless-stopped
+    ports:
+      - "{{ alertmanager_port }}:9093"
+    volumes:
+      - {{ monitor_data_dir }}/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    networks:
+      - monitor_net
+    depends_on:
+      - prometheus
+
+networks:
+  monitor_net:
+    driver: bridge

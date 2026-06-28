@@ -1,0 +1,45 @@
+[Unit]
+Description=GreatSQL 8.4.4-4 Server (双主复制)
+Documentation=https://greatsql.cn/
+After=network.target
+After=syslog.target
+
+[Install]
+WantedBy=multi-user.target
+
+[Service]
+User={{ greatsql_user }}
+Group={{ greatsql_group }}
+Type=notify
+TimeoutSec=600
+PIDFile={{ greatsql_run_dir }}/mysql.pid
+
+# 禁用 OOM Killer
+OOMScoreAdjust=-1000
+
+# jemalloc 内存分配器
+EnvironmentFile=-/etc/sysconfig/greatsql
+
+# 启动前检查
+ExecStartPre=/usr/bin/mkdir -p {{ greatsql_run_dir }}
+ExecStartPre=/usr/bin/chown -R {{ greatsql_user }}:{{ greatsql_group }} {{ greatsql_run_dir }}
+
+# 启动命令
+ExecStart={{ greatsql_base_dir }}/bin/mysqld --defaults-file={{ mysql_config_file }}
+
+# 限制
+LimitNOFILE=65535
+LimitNPROC=65535
+LimitMEMLOCK=infinity
+LimitCORE=infinity
+
+# 重启策略
+Restart=on-failure
+RestartSec=10
+StartLimitInterval=60
+StartLimitBurst=3
+
+# 安全
+PrivateTmp=false
+ProtectSystem=full
+NoNewPrivileges=true
